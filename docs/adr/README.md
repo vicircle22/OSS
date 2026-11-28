@@ -2,6 +2,7 @@
 
 - [템플릿](0000-template.md)
 - [ADR-0001: Wiki + 버전 관리 사본](0001-wiki-and-versioned-handbook.md)
+- [ADR-0002: AI SUMMIT TypeScript 스택](0002-ai-summit-typescript-stack.md)
 - [RFC-0001: 비동기 응답 정책 제안](../rfc/0001-async-response-policy.md)
 - [Wiki 개발 안내](https://github.com/vicircle22/OSS/wiki/Development-Guide)
 

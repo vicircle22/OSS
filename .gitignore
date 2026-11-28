@@ -25,3 +25,8 @@ unpacked/
 incoming/
 release-check/
 .ci-venv/
+
+# Node test coverage and Playwright output
+coverage/
+test-results/
+playwright-report/

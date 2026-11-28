@@ -1,0 +1,224 @@
+name: AI SUMMIT CI-CD
+
+# Test → coverage gate → Docker build and local run check → GHCR push → Render deploy and health check,
+# plus GitHub Pages production deploy and per-PR preview of the web app.
+on:
+  pull_request:
+    branches: [main]
+    paths: ['summit/**', '.github/workflows/summit-ci.yml']
+    types: [opened, synchronize, reopened, closed]
+  push:
+    branches: [main]
+    paths: ['summit/**', '.github/workflows/summit-ci.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: summit-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    working-directory: summit
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/ai-summit-api
+  PAGES_BASE: /${{ github.event.repository.name }}/
+
+jobs:
+  test:
+    name: Typecheck, test and coverage
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: summit/package-lock.json
+      - run: npm ci
+      - run: npm run build -w @vicircle22/ai-summit-core
+      - run: npm run typecheck
+      - name: Unit and integration tests with 80% coverage gate
+        run: npm run test:coverage
+      - name: Coverage summary
+        if: always()
+        run: |
+          {
+            echo '## Coverage (lines / branches / functions)'
+            echo '| Package | Lines | Branches | Functions |'
+            echo '| --- | --- | --- | --- |'
+            for dir in packages/core apps/api apps/web; do
+              f="$dir/coverage/coverage-summary.json"
+              [ -f "$f" ] || continue
+              node -e "const t=require('./$f').total;console.log('| $dir | '+t.lines.pct+'% | '+t.branches.pct+'% | '+t.functions.pct+'% |')"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: summit-coverage
+          path: summit/*/*/coverage/
+          retention-days: 14
+
+  docker:
+    name: Build image and verify local run
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build image for local verification
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: summit
+          load: true
+          tags: ai-summit-api:ci
+          build-args: APP_VERSION=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Run container and check /health and core API
+        run: |
+          docker run -d --name summit -p 8080:8080 -e APP_ENV=ci ai-summit-api:ci
+          for i in $(seq 1 30); do curl -fsS localhost:8080/health && break; sleep 1; done
+          curl -fsS localhost:8080/health | tee health.json
+          grep -q '"status":"ok"' health.json
+          curl -fsS -X POST localhost:8080/api/v1/contents -H 'content-type: application/json' -H 'x-visitor-id: ci-smoke-visitor' \
+            --data '{"body":"Docker smoke test body. It has two sentences for the mock analyzer."}'
+          docker inspect --format '{{.State.Health.Status}}' summit || true
+          docker logs summit | tail -20
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=sha,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+      - name: Push image to GHCR
+        id: push
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: summit
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: APP_VERSION=${{ github.sha }}
+          cache-from: type=gha
+
+  deploy-api:
+    name: Deploy API to Render
+    needs: docker
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: production-api
+      url: ${{ vars.SUMMIT_API_URL }}
+    steps:
+      - name: Trigger Render deploy of the new image
+        env:
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+          IMAGE_REF: ${{ env.IMAGE }}@${{ needs.docker.outputs.digest }}
+        run: |
+          if [ -z "$HOOK" ]; then echo "::warning::RENDER_DEPLOY_HOOK_URL is not set; skipping deploy"; exit 0; fi
+          curl -fsS -X POST "$HOOK&imgURL=$(node -p 'encodeURIComponent(process.env.IMAGE_REF)')" > /dev/null
+          echo "Deploy requested for $IMAGE_REF" >> "$GITHUB_STEP_SUMMARY"
+      - name: Wait for the new version to pass /health
+        env:
+          API_URL: ${{ vars.SUMMIT_API_URL }}
+          EXPECTED: ${{ github.sha }}
+        run: |
+          if [ -z "$API_URL" ]; then echo "::warning::SUMMIT_API_URL is not set; skipping health check"; exit 0; fi
+          for i in $(seq 1 40); do
+            body=$(curl -fsS "$API_URL/health" || true)
+            echo "$body"
+            if echo "$body" | grep -q "\"version\":\"$EXPECTED\"" && echo "$body" | grep -q '"status":"ok"'; then
+              echo "Healthy: $body" >> "$GITHUB_STEP_SUMMARY"; exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::New version did not become healthy within 10 minutes"; exit 1
+
+  pages:
+    name: Deploy web to GitHub Pages
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: summit-pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: summit/package-lock.json
+      - run: npm ci
+      - name: Build web
+        env:
+          VITE_BASE: ${{ env.PAGES_BASE }}
+          VITE_API_URL: ${{ vars.SUMMIT_API_URL }}
+        run: npm run build -w @ai-summit/web
+      - uses: JamesIves/github-pages-deploy-action@fa24774553152dd7873cd16ebd8d959b010c5445 # v4.9.0
+        with:
+          folder: summit/apps/web/dist
+          branch: gh-pages
+          clean-exclude: pr-preview/
+          force: false
+
+  preview:
+    name: PR preview on GitHub Pages
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: summit-pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: github.event.action != 'closed'
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: summit/package-lock.json
+      - name: Build preview
+        if: github.event.action != 'closed'
+        env:
+          VITE_BASE: ${{ env.PAGES_BASE }}pr-preview/pr-${{ github.event.number }}/
+          VITE_API_URL: ${{ vars.SUMMIT_API_URL }}
+        run: npm ci && npm run build -w @ai-summit/web
+      - uses: rossjrw/pr-preview-action@873417d2df72380da1f3978378fb58560bcde976 # v1.8.2
+        with:
+          source-dir: summit/apps/web/dist
+          preview-branch: gh-pages
+          umbrella-dir: pr-preview
