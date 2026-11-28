@@ -1,0 +1,9 @@
+**/node_modules
+**/dist
+**/coverage
+**/*.test.ts
+**/*.test.tsx
+apps/web/*
+!apps/web/package.json
+.env
+.env.*

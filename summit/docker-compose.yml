@@ -1,0 +1,28 @@
+# Local full stack: PostgreSQL + API. Web runs with `npm run dev -w @ai-summit/web`.
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: summit
+      POSTGRES_PASSWORD: summit
+      POSTGRES_DB: summit
+    ports: ['5432:5432']
+    volumes: [db-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U summit']
+      interval: 5s
+      retries: 10
+  api:
+    build: .
+    image: ai-summit-api:local
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://summit:summit@db:5432/summit
+      APP_ENV: development
+      CORS_ORIGINS: http://localhost:5173
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    ports: ['8080:8080']
+volumes:
+  db-data:
