@@ -4,6 +4,12 @@ OSS 개발 과목 프로젝트 REPO
 
 컴퓨터공학과 이승원, 컴퓨터공학과 이규호 공동 작업
 
+## AI SUMMIT 구현 (9~13주차 과제 기반)
+
+- [구현 안내·실행·플래그·배포 설정](summit/README.md)
+- [기술 스택 변경 기록 ADR-0002](docs/adr/0002-ai-summit-typescript-stack.md)
+- [CI/CD 실행 내역](https://github.com/vicircle22/OSS/actions/workflows/summit-ci.yml)
+
 ## 8주차 — 워크플로우 최적화
 
 - [구현·제출 안내](docs/Week8-Submission.md): 9개 Matrix, Reusable Workflow·Composite Action, 캐시, 변경 파일 기반 선택 배포
