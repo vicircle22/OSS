@@ -136,6 +136,9 @@ jobs:
     environment:
       name: production-api
       url: ${{ vars.SUMMIT_API_URL }}
+    defaults:
+      run:
+        working-directory: .
     steps:
       - name: Trigger Render deploy of the new image
         env:
